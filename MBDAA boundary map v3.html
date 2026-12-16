@@ -3,8 +3,12 @@
 <title>MBDAA boundary – draft map</title>
 <meta name="claude:search" content="An interactive draft map of a minor hockey association's boundary, with shared zones, restricted areas and right-of-choice areas drawn over a street map. Layers can be switched on and off from a legend that can be shown or hidden. Similar to a district or catchment boundary map.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<!-- Everything below loads from files kept next to this page, so the map works with no internet connection. -->
+<link rel="stylesheet" href="maplibre-gl.css">
+<script src="maplibre-gl.js"></script>
+<script src="pmtiles.js"></script>
+<script src="protomaps-basemaps.js"></script>
+<script src="basemap-glyphs.js"></script>
 <style>
  html,body{margin:0;height:100%;font:14px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
  #map{position:absolute;inset:0}
@@ -21,6 +25,12 @@
  .lgbtn{font:600 13px system-ui,sans-serif;background:#fff;color:#222;border:0;border-radius:8px;padding:10px 14px;min-height:40px;box-shadow:0 1px 6px rgba(0,0,0,.25);cursor:pointer}
  .lgbtn:focus-visible{outline:3px solid #2e9d5b}
  .draft{display:inline-block;background:#e67e22;color:#fff;font-size:11px;font-weight:600;padding:1px 6px;border-radius:3px;margin-left:4px;vertical-align:middle}
+ .tip{position:absolute;z-index:3;display:none;pointer-events:none;background:#fff;border-radius:3px;padding:6px;box-shadow:0 1px 3px rgba(0,0,0,.4);font-size:12px;color:#222;max-width:340px}
+ .town{font:600 12px system-ui,sans-serif;color:#222;text-shadow:0 0 3px #fff,0 0 3px #fff;white-space:nowrap;pointer-events:none}
+ .loadbox{position:absolute;z-index:4;left:50%;bottom:44px;transform:translateX(-50%);width:min(360px,calc(100vw - 48px))}
+ .loadbox .acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+ .loadbox .err{color:#c0392b}
+ #map.dropping::after{content:'Drop local_area.pmtiles to load the street map';position:absolute;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;background:rgba(46,157,91,.15);border:3px dashed #2e9d5b;font-weight:600}
 </style></head><body>
 <div id="map"></div>
 <script>
@@ -39,14 +49,80 @@ const STY = {
  avha_ild:   {color:'#0e7c86',weight:2.5,dashArray:'8 6',fillColor:'#0e7c86',fillOpacity:.10},
  glencoe:    {color:'#a0522d',weight:3,fillColor:'#a0522d',fillOpacity:.12}
 };
-const map = L.map('map',{zoomSnap:.25});
-// OpenStreetMap's own tile servers refuse pages opened from a saved file (no web address to send),
-// so a saved copy uses CARTO's free OSM-based tiles instead, and any OSM failure switches to them too.
-const OSM_ATTR='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-const cartoUrl='https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png';
-const cartoOpts={maxZoom:19,subdomains:'abcd',attribution:OSM_ATTR+' &copy; <a href="https://carto.com/attributions">CARTO</a>'};
-const base=L.tileLayer(cartoUrl,cartoOpts).addTo(map);
-const G={}; const grp=(k,label,on=true)=>G[k]={label,layer:L.layerGroup(),on};
+
+// ---- Offline street map --------------------------------------------------------------
+// The street map comes from local_area.pmtiles (OpenStreetMap data, Protomaps format) in this
+// folder, its labels from the fonts in basemap-glyphs.js, so nothing is fetched from the internet.
+// Browsers won't let a page opened from a file (file://) read another file on its own, so in that
+// case the page asks for local_area.pmtiles once (pick it or drop it on the map). Served from any
+// web server, even a local one (python -m http.server), it loads by itself.
+const PMTILES_FILE='local_area.pmtiles';
+const FLAVOR=basemaps.namedFlavor('light');
+const protocol=new pmtiles.Protocol();
+maplibregl.addProtocol('pmtiles',protocol.tile);
+maplibregl.addProtocol('glyphs',async p=>{
+  const m=/^glyphs:\/\/([^/]+)\/(\d+-\d+)\.pbf$/.exec(p.url);
+  const b64=m&&BASEMAP_GLYPHS[decodeURIComponent(m[1]).split(',')[0]]?.[m[2]];
+  return {data:b64?Uint8Array.from(atob(b64),c=>c.charCodeAt(0)).buffer:new ArrayBuffer(0)};
+});
+// The whole archive (about 11 MB) is held in memory, so any server works, range requests or not.
+class BufferSource{constructor(buf,key){this.buf=buf;this.key=key;}
+  getKey(){return this.key;}
+  async getBytes(offset,length){return {data:this.buf.slice(offset,offset+length)};}}
+// Town names this page draws itself; the street map's own copies of them are hidden.
+const TOWNS=[['Strathroy',42.957,-81.617],['Mt. Brydges',42.90,-81.497],['Komoka',42.945,-81.43],['Delaware',42.915,-81.42],['Kerwood',42.9449,-81.7437],['London',42.97,-81.30],['St. Thomas',42.80,-81.176],['Port Stanley',42.655,-81.214],['Ilderton',43.09,-81.387],['Lucan',43.185,-81.40],['Parkhill',43.16,-81.685],['Ailsa Craig',43.14,-81.56],['Glencoe',42.743,-81.712],['Wardsville',42.652,-81.757],['Newbury',42.683,-81.801],['Appin',42.737,-81.633],['Bothwell',42.645,-81.871]];
+const HIDE_NAMES=TOWNS.map(t=>t[0]).concat(['Mount Brydges']);
+function basemapLayers(){
+  return basemaps.layers('protomaps',FLAVOR,{lang:'en'})
+    // no icon sheet offline: drop the layers that are mostly icons (one-way arrows, highway shields, points of interest)
+    .filter(l=>l.id!=='background'&&!['roads_oneway','roads_shields','pois'].includes(l.id))
+    .map(l=>{
+      if(l.id==='places_locality'){
+        delete l.layout['icon-image'];
+        l.filter=['all',['==',['get','kind'],'locality'],['!',['in',['get','name'],['literal',HIDE_NAMES]]]];
+      }
+      return l;});
+}
+async function addBasemap(buf,name){
+  const archive=new pmtiles.PMTiles(new BufferSource(buf,name));
+  await archive.getHeader();                        // throws if this isn't a PMTiles file
+  protocol.add(archive);
+  if(map.getSource('protomaps')){basemapLayers().forEach(l=>map.getLayer(l.id)&&map.removeLayer(l.id));map.removeSource('protomaps');}
+  map.addSource('protomaps',{type:'vector',url:'pmtiles://'+name,
+    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, <a href="https://protomaps.com">Protomaps</a>'});
+  const before=map.getStyle().layers.find(l=>l.id.startsWith('ov'))?.id;  // street map goes under the boundaries
+  basemapLayers().forEach(l=>map.addLayer(l,before));
+}
+function askForBasemap(){
+  const box=document.createElement('div'); box.className='panel loadbox';
+  box.innerHTML=`<h1>Street map not loaded</h1>
+   <p>Opened from a file, the browser won't let this page read <b>${PMTILES_FILE}</b> by itself. Choose it below (it's in the same folder as this page) or drop it on the map. The boundaries work without it.</p>
+   <div class="acts"><input type="file" accept=".pmtiles"><button type="button" class="lgbtn">Not now</button></div><p class="err"></p>`;
+  const err=box.querySelector('.err'), el=map.getContainer();
+  const use=f=>f&&f.arrayBuffer().then(b=>addBasemap(b,f.name)).then(()=>box.remove())
+    .catch(()=>{err.textContent=`${f.name} isn't a street map file. Choose ${PMTILES_FILE}.`;});
+  box.querySelector('input').onchange=e=>use(e.target.files[0]);
+  box.querySelector('button').onclick=()=>box.remove();
+  el.addEventListener('dragover',e=>{e.preventDefault();el.classList.add('dropping');});
+  el.addEventListener('dragleave',e=>{if(e.target===el||!el.contains(e.relatedTarget))el.classList.remove('dropping');});
+  el.addEventListener('drop',e=>{e.preventDefault();el.classList.remove('dropping');use(e.dataTransfer.files[0]);});
+  el.appendChild(box);
+}
+
+// ---- Map ------------------------------------------------------------------------------
+const bb=[Infinity,Infinity,-Infinity,-Infinity];
+const ext=([x,y])=>{bb[0]=Math.min(bb[0],x);bb[1]=Math.min(bb[1],y);bb[2]=Math.max(bb[2],x);bb[3]=Math.max(bb[3],y);};
+const walk=c=>typeof c[0]==='number'?ext(c):c.forEach(walk);
+walk(DATA.features.find(f=>f.properties.id==='mbdaa').geometry.coordinates);
+[[-81.17,42.66],[-81.82,43.29],[-81.88,42.61]].forEach(ext);
+const padX=(bb[2]-bb[0])*.03, padY=(bb[3]-bb[1])*.03;
+const map=new maplibregl.Map({container:'map',maxZoom:19,dragRotate:false,pitchWithRotate:false,touchPitch:false,
+  bounds:[[bb[0]-padX,bb[1]-padY],[bb[2]+padX,bb[3]+padY]],
+  style:{version:8,glyphs:'glyphs://{fontstack}/{range}.pbf',sources:{},
+    layers:[{id:'bg',type:'background',paint:{'background-color':FLAVOR.background}}]}});
+map.touchZoomRotate.disableRotation();
+
+const G={}; const grp=(k,label,on=true)=>G[k]={label,on,ids:[],parts:[]};
 grp('area','Proposed MBDAA area (draft fill)');
 grp('mbshared','SDMHA / Mt. Brydges shared zone — counts IN');
 grp('restricted','SDMHA restricted area');
@@ -60,57 +136,102 @@ grp('roc_STR','Can play Strathroy');
 grp('roc_GLN','Can play Glencoe');
 grp('roc_STPS','Can play St. Thomas / Port Stanley');
 grp('centres','Centre points + road-routed check points');
-let areaLayer;
-['area','othershared','restricted','mbshared','london','guess','board'].forEach(role=>{
-  DATA.features.filter(f=>f.properties.role===role).forEach(f=>{
-    const l=L.geoJSON(f,{style:STY[role]}).bindTooltip(f.properties.label,{sticky:true}).addTo(G[role==='board'?'guess':role].layer);
-    if(f.properties.id==='mbdaa') areaLayer=l;});});
-L.circle([42.9449,-81.7437],{radius:900,...STY.othershared,dashArray:'6 5'})
- .bindTooltip('SDMHA / Watford shared: Village of Kerwood (no boundary defined — circle is a marker only)',{sticky:true}).addTo(G.othershared.layer);
+// Sort features into the groups first; layers are added group by group, so earlier groups draw underneath.
+const put=(g,features,style)=>G[g].parts.push({features:[].concat(features),style});
+['area','othershared','restricted','mbshared','london','guess','board'].forEach(role=>
+  DATA.features.filter(f=>f.properties.role===role).forEach(f=>put(role==='board'?'guess':role,f,STY[role])));
+const circle=(lng,lat,m,n=64)=>{const r=[];for(let i=0;i<=n;i++){const a=i/n*2*Math.PI;
+  r.push([lng+m/(111320*Math.cos(lat*Math.PI/180))*Math.cos(a),lat+m/110574*Math.sin(a)]);}return {type:'Polygon',coordinates:[r]};};
+put('othershared',{type:'Feature',properties:{label:'SDMHA / Watford shared: Village of Kerwood (no boundary defined — circle is a marker only)'},
+  geometry:circle(-81.7437,42.9449,900)},{...STY.othershared,dashArray:'6 5'});
+const centres=[], samples=[];
 ROC.features.forEach(f=>{
-  const p=f.properties, ll=f.geometry.type==='Point'?[f.geometry.coordinates[1],f.geometry.coordinates[0]]:null;
+  const p=f.properties;
   if(p.role==='can'){
     if(p.centre==='ILD') return;   // shown in the Ausable layer
     const g=p.centre==='MB'?'roc_MB':p.centre==='STR'?'roc_STR':p.centre==='GLN'?'roc_GLN':'roc_STPS';
-    L.geoJSON(f,{style:{color:COL[p.centre],weight:2.5,dashArray:'4 6',fillColor:COL[p.centre],fillOpacity:.08}}).bindTooltip(p.label,{sticky:true}).addTo(G[g].layer);}
-  else if(p.role==='avha'||p.role==='avha_ild') L.geoJSON(f,{style:STY[p.role]}).bindTooltip(p.label,{sticky:true}).addTo(G.avha.layer);
-  else if(p.role==='glencoe') L.geoJSON(f,{style:STY.glencoe}).bindTooltip(p.label,{sticky:true}).addTo(G.glencoe.layer);
-  else if(p.role==='centre') L.circleMarker(ll,{radius:8,color:COL[p.centre],weight:3,fillColor:'#fff',fillOpacity:1}).bindTooltip(p.label).addTo(G.centres.layer);
-  else if(p.role==='sample'){
-    const one=p.set.length===1, c=one?COL[p.set[0]]:'#f1c40f';
-    L.circleMarker(ll,{radius:5,color:'#fff',weight:1.5,fillColor:c,fillOpacity:1}).bindTooltip(p.label).addTo(G.centres.layer);}
+    put(g,f,{color:COL[p.centre],weight:2.5,dashArray:'4 6',fillColor:COL[p.centre],fillOpacity:.08});}
+  else if(p.role==='avha'||p.role==='avha_ild') put('avha',f,STY[p.role]);
+  else if(p.role==='glencoe') put('glencoe',f,STY.glencoe);
+  else if(p.role==='centre') centres.push({...f,properties:{...p,c:COL[p.centre]}});
+  else if(p.role==='sample') samples.push({...f,properties:{...p,c:p.set.length===1?COL[p.set[0]]:'#f1c40f'}});
 });
-Object.values(G).forEach(g=>g.on&&g.layer.addTo(map));
-map.fitBounds(areaLayer.getBounds().extend([42.66,-81.17]).extend([43.29,-81.82]).extend([42.61,-81.88]).pad(.03));
-[['Strathroy',42.957,-81.617],['Mt. Brydges',42.90,-81.497],['Komoka',42.945,-81.43],['Delaware',42.915,-81.42],['Kerwood',42.9449,-81.7437],['London',42.97,-81.30],['St. Thomas',42.80,-81.176],['Port Stanley',42.655,-81.214],['Ilderton',43.09,-81.387],['Lucan',43.185,-81.40],['Parkhill',43.16,-81.685],['Ailsa Craig',43.14,-81.56],['Glencoe',42.743,-81.712],['Wardsville',42.652,-81.757],['Newbury',42.683,-81.801],['Appin',42.737,-81.633],['Bothwell',42.645,-81.871]]
- .forEach(([n,la,lo])=>L.marker([la,lo],{interactive:false,icon:L.divIcon({className:'',html:`<div style="font:600 12px system-ui;color:#222;text-shadow:0 0 3px #fff,0 0 3px #fff;white-space:nowrap;transform:translate(-50%,-50%)">${n}</div>`})}).addTo(map));
+
+const TIP=[]; let nid=0;
+function overlay(g,{features,style:s}){
+  const src='ov'+(nid++), vis=G[g].on?'visible':'none', add=l=>{map.addLayer({source:src,layout:{visibility:vis},...l});G[g].ids.push(l.id);};
+  map.addSource(src,{type:'geojson',data:{type:'FeatureCollection',features}});
+  if(s.fillColor){add({id:src+'f',type:'fill',paint:{'fill-color':s.fillColor,'fill-opacity':s.fillOpacity}});TIP.push(src+'f');}
+  if(s.weight){
+    const dash=s.dashArray&&s.dashArray.split(/\s+/).map(v=>v/s.weight);   // Leaflet dashes are pixels, MapLibre's are line widths
+    add({id:src+'l',type:'line',layout:{visibility:vis,'line-join':'round','line-cap':dash?'butt':'round'},
+      paint:{'line-color':s.color,'line-width':s.weight,...(dash?{'line-dasharray':dash}:{})}});
+    add({id:src+'h',type:'line',paint:{'line-color':'#000','line-opacity':0,'line-width':s.weight+10}});  // easier to hover
+    TIP.push(src+'h');}
+}
+function points(g,features,id,paint){
+  map.addSource(id,{type:'geojson',data:{type:'FeatureCollection',features}});
+  map.addLayer({id,type:'circle',source:id,layout:{visibility:G[g].on?'visible':'none'},paint});
+  G[g].ids.push(id); TIP.push(id);
+}
+function setGroup(k,on){G[k].on=on;G[k].ids.forEach(id=>map.setLayoutProperty(id,'visibility',on?'visible':'none'));}
+
+map.on('load',()=>{
+  Object.keys(G).forEach(k=>G[k].parts.forEach(part=>overlay(k,part)));
+  // circle-radius excludes the outline, Leaflet's radius runs to its middle
+  points('centres',samples,'ov_samples',{'circle-radius':4.25,'circle-color':['get','c'],'circle-stroke-color':'#fff','circle-stroke-width':1.5});
+  points('centres',centres,'ov_centres',{'circle-radius':6.5,'circle-color':'#fff','circle-stroke-color':['get','c'],'circle-stroke-width':3});
+  fetch(PMTILES_FILE).then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer();})
+    .then(b=>addBasemap(b,PMTILES_FILE)).catch(askForBasemap);
+  map.addControl(new Legend(),'top-right');
+});
+map.addControl(new maplibregl.NavigationControl({showCompass:false}),'top-left');
+map.addControl(new maplibregl.ScaleControl({unit:'metric'}),'bottom-left');
+TOWNS.forEach(([n,la,lo])=>{const el=document.createElement('div');el.className='town';el.textContent=n;
+  new maplibregl.Marker({element:el,anchor:'center'}).setLngLat([lo,la]).addTo(map);});
+
+// Hover (or tap) anything for its name.
+const tip=document.createElement('div'); tip.className='tip'; map.getContainer().appendChild(tip);
+function showTip(e){
+  const f=TIP.length&&map.queryRenderedFeatures(e.point,{layers:TIP})[0];
+  map.getCanvas().style.cursor=f?'pointer':'';
+  if(!f){tip.style.display='none';return;}
+  tip.textContent=f.properties.label; tip.style.display='block';
+  const W=map.getContainer().clientWidth, w=tip.offsetWidth, h=tip.offsetHeight;
+  tip.style.left=(e.point.x+14+w>W?e.point.x-14-w:e.point.x+14)+'px';
+  tip.style.top=Math.max(4,e.point.y-h/2)+'px';
+}
+map.on('mousemove',showTip); map.on('click',showTip);
+map.getCanvas().addEventListener('mouseleave',()=>{tip.style.display='none';});
+map.on('movestart',e=>{if(e.originalEvent&&e.originalEvent.type.startsWith('touch'))tip.style.display='none';});
+
 const SW={area:'fill" style="border-color:#2e9d5b;background:#2e9d5b33',mbshared:'fill" style="border-color:#7b3fa0;background:#7b3fa044',
  restricted:'fill" style="border-color:#c0392b;background:#c0392b22',othershared:'fill" style="border-color:#5d7891;background:#5d789122',
  london:'" style="border-color:#1f3a93',guess:'" style="border-color:#e67e22;border-top-style:dashed',avha:'fill" style="border-color:#0e7c86;background:#0e7c8622',glencoe:'fill" style="border-color:#a0522d;background:#a0522d22',
  roc_MB:'fill" style="border-color:#2e9d5b;border-style:dashed;background:#2e9d5b18',roc_STR:'fill" style="border-color:#c0392b;border-style:dashed;background:#c0392b18',
  roc_GLN:'fill" style="border-color:#a0522d;border-style:dashed;background:#a0522d18',roc_STPS:'fill" style="border-color:#7f8c8d;border-style:dashed;background:#7f8c8d18',centres:'dot'};
-const Legend=L.Control.extend({onAdd(){
-  const w=L.DomUtil.create('div','lgwrap');
-  const b=L.DomUtil.create('button','lgbtn',w); b.type='button';
-  const d=L.DomUtil.create('div','panel',w); d.id='legend-panel'; b.setAttribute('aria-controls','legend-panel');
+const mk=(tag,cls,parent)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(parent)parent.appendChild(e);return e;};
+class Legend{onAdd(){
+  const w=mk('div','maplibregl-ctrl lgwrap');
+  const b=mk('button','lgbtn',w); b.type='button';
+  const d=mk('div','panel',w); d.id='legend-panel'; b.setAttribute('aria-controls','legend-panel');
   let shown=window.innerWidth>700;
   const set=v=>{shown=v;d.style.display=v?'':'none';b.textContent=v?'Hide legend':'Show legend';b.setAttribute('aria-expanded',v);};
   set(shown); b.onclick=()=>set(!shown);
   d.innerHTML=`<h1>MBDAA boundary <span class="draft">DRAFT</span></h1>
    <p>Solid = from a boundary document, municipal limit or City of London limit. Dashed = estimate or guess, for the board to confirm. Hover anything for its name.</p>`;
-  const sec=(t,keys)=>{const h=L.DomUtil.create('h2','',d);h.textContent=t;keys.forEach(k=>{
-    const row=L.DomUtil.create('label','row',d);
+  const sec=(t,keys)=>{const h=mk('h2','',d);h.textContent=t;keys.forEach(k=>{
+    const row=mk('label','row',d);
     row.innerHTML=`<input type="checkbox" ${G[k].on?'checked':''}><span class="sw ${SW[k]}"></span><span>${G[k].label}</span>`;
-    row.querySelector('input').onchange=e=>e.target.checked?G[k].layer.addTo(map):map.removeLayer(G[k].layer);});};
+    row.querySelector('input').onchange=e=>setGroup(k,e.target.checked);});};
   sec('Boundaries',['area','mbshared','restricted','othershared','london','guess','avha','glencoe']);
   sec('OMHA 3.4 right of choice (8 km, by road, estimated)',['roc_MB','roc_STR','roc_GLN','roc_STPS','centres']);
-  const n=L.DomUtil.create('details','',d);
+  const n=mk('details','',d);
   n.innerHTML=`<summary>How the right-of-choice areas are drawn</summary>
    <p>Each dashed area is where that centre is within 8 km (by road) of whichever centre is closest. Where two areas overlap, families there have a choice; outside every other area, they must play the closest centre.</p>
    <p>Road distance is estimated as straight-line distance × 1.32, the median from 50 road-routed check points. The estimate matched real routing at 39 of 50 points; the misses were all near an 8 km edge. Hover a check point for its real road distances (green/red/grey = must play one centre, yellow = choice).</p>
    <p>Centres used: Mt. Brydges, Strathroy, Ilderton, Glencoe, St. Thomas, Port Stanley. Other nearby centres (Lambeth, Dutton, West Lorne, Lucan, North Middlesex, London) are not in the calculation. North Middlesex and Lucan Biddulph are treated as fully Ausable, and Southwest Middlesex and Bothwell as fully Glencoe (Glencoe's own dashed area can reach beyond them), and Ilderton's area is kept inside Middlesex Centre. The areas stop at a study window around these centres; past its south edge, Dutton would take over.</p>`;
-  const s=L.DomUtil.create('p','',d); s.innerHTML='Map data: OpenStreetMap via overpass.ch, 14 Dec 2026.';
-  L.DomEvent.disableClickPropagation(w); L.DomEvent.disableScrollPropagation(w); return w;}});
-new Legend({position:'topright'}).addTo(map);
-L.control.scale({imperial:false,position:'bottomleft'}).addTo(map);
+  const s=mk('p','',d); s.innerHTML='Map data: OpenStreetMap via overpass.ch, 14 Dec 2026. Street map: OpenStreetMap via Protomaps, stored with this page.';
+  return w;}
+  onRemove(){}}
 </script></body></html>
